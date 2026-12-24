@@ -1,6 +1,8 @@
 import calendar
 import json
 import os
+import hashlib
+import secrets
 
 import frappe
 from erpnext.accounts.utils import get_fiscal_year
@@ -38,15 +40,16 @@ from employee_self_service.mobile.api_utils import (
 from employee_self_service.utils import get_employees_having_an_event_today
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["POST"])
 def login(usr, pwd):
     try:
+        # Step 1: Validate username and password
         login_manager = LoginManager()
         login_manager.authenticate(usr, pwd)
 
         user = login_manager.user
 
-        # Check if user has ESS Admin Manager role
+        # Step 2: Check ESS Admin Manager role
         is_admin = frappe.db.exists(
             "Has Role",
             {
@@ -55,36 +58,155 @@ def login(usr, pwd):
             }
         )
 
-        # Existing employee validation
-        # Skip only for admin users
+        # Step 3: Validate employee for non-admin users
         if not is_admin:
             validate_employee(user)
 
-        login_manager.post_login()
+        # Step 4: Check whether Email OTP is enabled
+        ess_settings = get_ess_settings()
 
-        if frappe.response["message"] == "Logged In":
-            # Existing functionality (unchanged)
-            frappe.response["user"] = user
-            frappe.response["key_details"] = generate_key(user)
+        if not cint(ess_settings.enable_email_otp):
 
-            # Existing employee functionality
-            if not is_admin:
-                emp_data = get_employee_by_user(user)
-                frappe.response["employee_id"] = emp_data.get("name")
+            # OTP disabled: Continue with normal login
+            login_manager.post_login()
 
-            # Additional admin info only
-            frappe.response["user_type"] = (
-                "admin" if is_admin else "employee"
+            if frappe.response.get("message") == "Logged In":
+                frappe.response["user"] = user
+                frappe.response["key_details"] = generate_key(user)
+
+                if not is_admin:
+                    emp_data = get_employee_by_user(user)
+                    frappe.response["employee_id"] = emp_data.get("name")
+
+                frappe.response["user_type"] = (
+                    "admin" if is_admin else "employee"
+                )
+
+            return gen_response(
+                200,
+                frappe.response.get("message", "Logged In")
             )
 
-        gen_response(200, frappe.response["message"])
+        # Step 5 onwards: Existing OTP implementation
+
+        # Retrieve registered email
+        email = frappe.db.get_value("User", user, "email")
+
+        if not email:
+            return gen_response(
+                500,
+                "No registered email address found for this account. Please contact your administrator."
+            )
+
+        # Generate six-digit OTP
+        otp = f"{secrets.randbelow(1000000):06d}"
+
+        # Generate unique challenge ID
+        challenge_id = secrets.token_urlsafe(32)
+
+        # Hash OTP before storing it
+        otp_hash = hashlib.sha256(
+            f"{challenge_id}:{otp}".encode()
+        ).hexdigest()
+
+        # Prepare challenge information
+        challenge_data = {
+            "user": user,
+            "email": email,
+            "otp_hash": otp_hash,
+            "attempts": 0,
+            "is_admin": bool(is_admin),
+            "employee_id": None,
+            "expires_at": now_datetime().timestamp() + 300,
+            "resend_count": 0,
+        }
+
+        # Store employee ID for non-admin users
+        if not is_admin:
+            emp_data = get_employee_by_user(user)
+            challenge_data["employee_id"] = emp_data.get("name")
+
+        # Store challenge for five minutes
+        cache_key = f"ess_mobile_email_otp:{challenge_id}"
+
+        frappe.cache.set_value(
+            cache_key,
+            challenge_data,
+            expires_in_sec=300
+        )
+
+        # Prevent immediate OTP resend
+        frappe.cache.set_value(
+            f"ess_mobile_otp_resend:{challenge_id}",
+            1,
+            expires_in_sec=60
+        )
+
+        # Mask email address
+        email_parts = email.split("@", 1)
+
+        if len(email_parts) == 2:
+            email_name = email_parts[0]
+            email_domain = email_parts[1]
+
+            masked_email = (
+                email_name[:2]
+                + "*" * max(1, len(email_name) - 2)
+                + "@"
+                + email_domain
+            )
+        else:
+            masked_email = "your registered email"
+
+        # Send OTP email
+        try:
+            frappe.sendmail(
+                recipients=[email],
+                subject="Your AlphaX ESS Login Verification Code",
+                message=f"""
+                    <p>Hello,</p>
+
+                    <p>Your AlphaX ESS login verification code is:</p>
+
+                    <h2>{otp}</h2>
+
+                    <p>This code expires in 5 minutes.</p>
+
+                    <p>If you did not request this code, please ignore this email.</p>
+                """,
+                delayed=False
+            )
+
+        except Exception:
+            frappe.cache.delete_value(cache_key)
+
+            frappe.log_error(
+                title="ESS Mobile OTP Email Error",
+                message=frappe.get_traceback()
+            )
+
+            return gen_response(
+                500,
+                "Unable to send verification email. Please try again later."
+            )
+
+        # Return OTP challenge
+        gen_response(200, "OTP Required")
+
+        frappe.response["otp_required"] = True
+        frappe.response["challenge_id"] = challenge_id
+        frappe.response["masked_email"] = masked_email
+        frappe.response["expires_in"] = 300
+        frappe.response["resend_after"] = 60
 
     except frappe.AuthenticationError:
-        gen_response(500, frappe.response["message"])
+        gen_response(
+            500,
+            frappe.response.get("message", "Invalid login credentials")
+        )
 
     except Exception as e:
         return exception_handel(e)
-
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 def forgot_password(email=None):

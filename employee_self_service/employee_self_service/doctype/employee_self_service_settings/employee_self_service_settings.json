@@ -29,6 +29,8 @@
   "submit_timesheet",
   "enable_device_restrictions",
   "enable_role_based_menu_visibility",
+  "section_break_otp",
+  "enable_email_otp",
   "section_break_yu4ls",
   "location_validate",
   "check_in_with_location",
@@ -273,7 +275,19 @@
    "fieldname": "show_stock_balance_in_item_list",
    "fieldtype": "Check",
    "label": "Show Stock Balance in Item List"
-  }
+  },
+  {
+ "fieldname": "section_break_otp",
+ "fieldtype": "Section Break",
+ "label": "Authentication Configuration"
+},
+{
+ "default": "1",
+ "description": "Enable email OTP verification during ESS mobile app login.",
+ "fieldname": "enable_email_otp",
+ "fieldtype": "Check",
+ "label": "Enable Email OTP Authentication"
+}
  ],
  "index_web_pages_for_search": 1,
  "issingle": 1,
